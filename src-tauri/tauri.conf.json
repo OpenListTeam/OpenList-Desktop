@@ -12,6 +12,8 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "OpenList Desktop",
         "width": 1200,
         "height": 800,

@@ -7,6 +7,8 @@ use url::{Host, Url};
 mod cmd;
 mod conf;
 mod core;
+mod launch_context;
+mod main_window;
 mod object;
 mod tray;
 mod utils;
@@ -284,17 +286,16 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            // 该回调在 Windows 上跑在 WndProc（主线程）里，不能同步创建 WebView。
+            main_window::spawn_show_main_window(app);
         }))
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
-            Some(vec![]),
+            // 自启拉起时带上标记参数，用来区分「登录自启」和「用户手动打开」。
+            Some(vec![launch_context::AUTOSTART_ARG]),
         ))
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_shell::init())
@@ -365,7 +366,17 @@ pub fn run() {
             }
             utils::path::get_app_config_dir()?;
             let settings = conf::config::MergedSettings::load().unwrap_or_default();
-            let show_window = settings.app.show_window_on_startup.unwrap_or(true);
+            // 「启动时显示窗口」只对登录自启生效。用户自己打开应用时必须看到界面：
+            // 主窗口关闭后会被销毁，若此时不建窗口，点程序坞图标也没有任何反应。
+            let launched_by_autostart = launch_context::launched_by_autostart();
+            let show_window = if launched_by_autostart {
+                settings.app.show_window_on_startup.unwrap_or(true)
+            } else {
+                true
+            };
+            log::info!(
+                "Launch context: autostart={launched_by_autostart}, show_window_on_startup={show_window}"
+            );
 
             // Apply macOS dock icon visibility setting
             #[cfg(target_os = "macos")]
@@ -411,30 +422,37 @@ pub fn run() {
                     }
                 }
             });
-            if let Some(window) = app.get_webview_window("main") {
-                if show_window {
-                    let _ = window.show();
-                    log::info!("Main window shown on startup based on user preference");
-                } else {
-                    log::info!("Main window hidden on startup based on user preference");
-                }
-
-                let app_handle_clone = app_handle.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        if let Some(window) = app_handle_clone.get_webview_window("main") {
-                            let _ = window.hide();
-                        }
+            if show_window {
+                match main_window::get_or_create_main_window(app_handle) {
+                    Ok(window) => {
+                        let _ = window.show();
+                        log::info!("Main window shown on startup based on user preference");
                     }
-                });
+                    Err(e) => log::error!("Failed to create main window on startup: {e}"),
+                }
+            } else {
+                log::info!("Main window skipped on startup (tray-only mode)");
             }
 
             log::info!("OpenList Desktop initialized successfully");
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            match event {
+                // 主窗口销毁后不要退出进程：应用要留在托盘里。
+                // 只有 app.exit() / app.restart() 这类显式退出（带 code）才真正结束。
+                tauri::RunEvent::ExitRequested {
+                    api, code: None, ..
+                } => api.prevent_exit(),
+                // 点程序坞图标、或在访达里再次打开时重建窗口。
+                // 窗口已经被销毁，不处理这个事件就再也叫不出界面了。
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen { .. } => main_window::spawn_show_main_window(_app_handle),
+                _ => {}
+            }
+        });
 }
 
 #[cfg(test)]

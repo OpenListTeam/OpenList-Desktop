@@ -1,9 +1,10 @@
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WebviewWindow};
+use tauri::{AppHandle, Manager};
 
 use crate::cmd;
 use crate::core::process_manager::ProcessInfo;
+use crate::main_window;
 use crate::object::structs::AppState;
 
 const ID_QUIT: &str = "quit";
@@ -96,17 +97,8 @@ async fn handle_menu_event(app: &AppHandle, id: &str) -> Result<(), String> {
     match id {
         ID_QUIT => app.exit(0),
         ID_RESTART_APP => app.restart(),
-        ID_SHOW => {
-            if let Some(window) = get_main_window(app) {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
-        }
-        ID_HIDE => {
-            if let Some(w) = get_main_window(app) {
-                let _ = w.hide();
-            }
-        }
+        ID_SHOW => main_window::show_main_window(app),
+        ID_HIDE => main_window::destroy_main_window(app),
         ID_SERVICE_START | ID_SERVICE_STOP => {
             let action = id.replace("_service", "");
             handle_core_action(app, &action).await?;
@@ -119,19 +111,8 @@ async fn handle_menu_event(app: &AppHandle, id: &str) -> Result<(), String> {
 }
 
 fn toggle_window_visibility(app: &AppHandle) {
-    if let Some(window) = get_main_window(app) {
-        let is_visible = window.is_visible().unwrap_or(false);
-        if is_visible {
-            let _ = window.hide();
-        } else {
-            let _ = window.show();
-            let _ = window.set_focus();
-        }
-    }
-}
-
-fn get_main_window(app: &AppHandle) -> Option<WebviewWindow> {
-    app.get_webview_window("main")
+    // 托盘图标事件在主线程回调里，创建窗口必须丢到异步任务，否则 Windows 会死锁。
+    main_window::spawn_toggle_main_window(app);
 }
 
 async fn handle_core_action(app: &AppHandle, action: &str) -> Result<ProcessInfo, String> {
