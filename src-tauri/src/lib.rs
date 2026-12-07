@@ -7,6 +7,7 @@ use url::{Host, Url};
 mod cmd;
 mod conf;
 mod core;
+mod main_window;
 mod object;
 mod tray;
 mod utils;
@@ -284,10 +285,8 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            // 该回调在 Windows 上跑在 WndProc（主线程）里，不能同步创建 WebView。
+            main_window::spawn_show_main_window(app);
         }))
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_opener::init())
@@ -411,30 +410,33 @@ pub fn run() {
                     }
                 }
             });
-            if let Some(window) = app.get_webview_window("main") {
-                if show_window {
-                    let _ = window.show();
-                    log::info!("Main window shown on startup based on user preference");
-                } else {
-                    log::info!("Main window hidden on startup based on user preference");
-                }
-
-                let app_handle_clone = app_handle.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        if let Some(window) = app_handle_clone.get_webview_window("main") {
-                            let _ = window.hide();
-                        }
+            if show_window {
+                match main_window::get_or_create_main_window(app_handle) {
+                    Ok(window) => {
+                        let _ = window.show();
+                        log::info!("Main window shown on startup based on user preference");
                     }
-                });
+                    Err(e) => log::error!("Failed to create main window on startup: {e}"),
+                }
+            } else {
+                log::info!("Main window skipped on startup (tray-only mode)");
             }
 
             log::info!("OpenList Desktop initialized successfully");
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|_app_handle, event| {
+            // 主窗口销毁后不要退出进程：应用要留在托盘里。
+            // 只有 app.exit() / app.restart() 这类显式退出（带 code）才真正结束。
+            if let tauri::RunEvent::ExitRequested {
+                api, code: None, ..
+            } = event
+            {
+                api.prevent_exit();
+            }
+        });
 }
 
 #[cfg(test)]
